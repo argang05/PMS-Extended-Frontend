@@ -7,6 +7,7 @@ import { CheckCircle2, ArrowRight } from "lucide-react";
 import NineBoxMatrixCard from "@/components/NineBoxMatrixCard";
 import AdminConfirmDialog from "@/components/admin/AdminConfirmDialog";
 import DescriptiveScoringConfiguration from "@/components/admin/scoring/DescriptiveScoringConfiguration";
+import PotentialSWOTReview, { PotentialSWOTVisibilityControls } from "@/components/admin/scoring/PotentialSWOTReview";
 import useScoringPreferences from "@/hooks/useScoringPreferences";
 import { useScoringReadiness } from "@/hooks/useScoringReadiness";
 import {
@@ -17,6 +18,7 @@ import {
 } from "@/lib/scoring/scoringConsoleUtils";
 
 const ANALYTICS_EVENT = "tor:analytics-release-changed";
+const SWOT_VISIBILITY_FIELDS = ["show_rm_swot", "show_skip_swot"];
 const cardClass = "rounded-[28px] bg-white p-6 shadow-[0_12px_30px_rgba(0,0,0,0.08)]";
 const inputClass = "w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm text-[#111827] outline-none transition focus:border-[#F6490D]/25 focus:ring-4 focus:ring-[#F6490D]/8 disabled:opacity-60";
 const panelClass = "rounded-2xl border border-gray-200 bg-[#FCFCFD] p-4";
@@ -244,6 +246,7 @@ function ScoringConsole({ accessToken, employeeNumber }) {
   const [resultErrors, setResultErrors] = useState({});
   const [busy, setBusy] = useState("");
   const [analyticsReleaseData, setAnalyticsReleaseData] = useState(null);
+  const [analyticsReleaseLoading, setAnalyticsReleaseLoading] = useState(false);
   const [releaseError, setReleaseError] = useState("");
   const [overrideScore, setOverrideScore] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
@@ -271,6 +274,7 @@ function ScoringConsole({ accessToken, employeeNumber }) {
   const { readiness, engines, analyticsRelease, progress, verified, refresh: refreshReadiness } = scoring;
   const workflowBusy = Boolean(busy || confirmation || confirmationLoading || preferences.saving);
   const canOperate = !workflowBusy && verified;
+  const pendingSWOTField = busy.startsWith("swot-visibility-") ? busy.slice("swot-visibility-".length) : "";
   const scoreData = scoring.isCurrent("performance") && isCurrentResult("score", results.score) ? results.score : null;
   const ppiData = scoring.isCurrent("ppi") && isCurrentResult("ppi", results.ppi) ? results.ppi : null;
   const potentialData = scoring.isCurrent("potential") && isCurrentResult("potential", results.potential) ? results.potential : null;
@@ -379,6 +383,7 @@ function ScoringConsole({ accessToken, employeeNumber }) {
     setAppraisalOverridePercent("");
     setAppraisalOverrideReason("");
     setAnalyticsReleaseData(null);
+    setAnalyticsReleaseLoading(Boolean(id));
     setReleaseError("");
     setInvalidationNotice(null);
     setReconciliationError("");
@@ -399,16 +404,18 @@ function ScoringConsole({ accessToken, employeeNumber }) {
   }, [loading, listError, questionnaires, handleSelectQuestionnaire]);
 
   const fetchAnalyticsReleaseStatus = useCallback(async (id, version) => {
+    if (!isCurrentSelection(id, version)) return null;
     releaseRequestRef.current?.abort();
     const controller = new AbortController();
     releaseRequestRef.current = controller;
+    setAnalyticsReleaseLoading(true);
     try {
       const data = await api(`/api/scoring/analytics-release/${id}`, "GET", undefined, controller.signal);
       if (!data || typeof data.is_released_to_employee !== "boolean") throw new Error("Invalid analytics release response.");
-      if (isCurrentSelection(id, version) && releaseRequestRef.current === controller) {
-        setAnalyticsReleaseData(data);
-        setReleaseError("");
-      }
+      if (data.questionnaire_id != null && String(data.questionnaire_id) !== String(id)) throw new Error("Analytics release response does not match the selected questionnaire.");
+      if (!isCurrentSelection(id, version) || releaseRequestRef.current !== controller) return null;
+      setAnalyticsReleaseData(data);
+      setReleaseError("");
       return data;
     } catch (error) {
       if (error.name !== "AbortError" && isCurrentSelection(id, version) && releaseRequestRef.current === controller) {
@@ -417,7 +424,10 @@ function ScoringConsole({ accessToken, employeeNumber }) {
       }
       return null;
     } finally {
-      if (releaseRequestRef.current === controller) releaseRequestRef.current = null;
+      if (releaseRequestRef.current === controller) {
+        releaseRequestRef.current = null;
+        if (isCurrentSelection(id, version)) setAnalyticsReleaseLoading(false);
+      }
     }
   }, [api, isCurrentSelection]);
 
@@ -475,39 +485,31 @@ function ScoringConsole({ accessToken, employeeNumber }) {
     } = options;
     if (!isCurrentSelection(id, version)) return null;
     setReconciliationError("");
-  
     const auxiliaryRequests = Promise.allSettled([
       fetchAnalyticsReleaseStatus(id, version),
       refreshPreferences ? refreshAllPreferences() : Promise.resolve(null),
       refreshList ? loadQuestionnaires() : Promise.resolve(null)
     ]);
-  
     let fresh;
     try {
       fresh = await refreshReadiness();
     } catch {
       fresh = null;
     }
-  
     if (!isCurrentSelection(id, version)) return null;
-  
     if (!fresh || String(fresh.questionnaire_id) !== String(id)) {
       clearResults(affectedKeys);
       setReconciliationError("Unable to verify the latest scoring readiness. Refresh status before continuing.");
       await auxiliaryRequests;
       return null;
     }
-  
     const outdatedKeys = RESULT_KEYS.filter(key => fresh[RESULT_ENGINE_MAP[key]]?.is_current !== true);
     if (outdatedKeys.length) clearResults(outdatedKeys);
-  
     const keysToFetch = [...new Set([
       ...affectedKeys.filter(key => visibility[key] || results[key]),
       ...(showKey ? [showKey] : [])
     ])].filter(key => fresh[RESULT_ENGINE_MAP[key]]?.is_current === true);
-  
     const resolvedAssessmentId = fresh.assessment_id ?? assessmentId;
-  
     await Promise.allSettled([
       auxiliaryRequests,
       ...keysToFetch.map(key => fetchResultData(
@@ -515,15 +517,12 @@ function ScoringConsole({ accessToken, employeeNumber }) {
         key === showKey, affectedKeys.includes(key)
       ))
     ]);
-  
     if (!isCurrentSelection(id, version)) return null;
-  
     setInvalidationNotice(previous =>
       previous && previous.keys.every(key =>
         fresh[RESULT_ENGINE_MAP[key]]?.is_current === true
       ) ? null : previous
     );
-  
     return fresh;
   }
 
@@ -562,7 +561,6 @@ function ScoringConsole({ accessToken, employeeNumber }) {
       successMessage = "Operation completed successfully.",
       refreshList = false, refreshPreferences = true
     } = options;
-  
     let response;
     try {
       response = await mutation();
@@ -576,26 +574,20 @@ function ScoringConsole({ accessToken, employeeNumber }) {
       });
       throw error;
     }
-  
     if (!isCurrentSelection(id, version) || response?.stale) return null;
-  
     if (response?.invalidation?.invalidated === true) {
       clearResults(affectedKeys);
       setAnalyticsReleaseData(null);
     }
-  
     const fresh = await reconcileBackend(id, version, assessmentId, {
       affectedKeys, showKey, refreshList, refreshPreferences
     });
-  
     if (!isCurrentSelection(id, version)) return null;
-  
     if (fresh) {
       toast.success(response?.message || successMessage);
     } else {
       toast.warning("The operation was saved, but the latest scoring state could not be verified. Refresh status before continuing.");
     }
-  
     return { response, readiness: fresh };
   }
 
@@ -709,12 +701,10 @@ function ScoringConsole({ accessToken, employeeNumber }) {
     if (!scoring.canCalculate(engine)) {
       return toast.error("Complete the required prerequisites before calculating this result.");
     }
-  
     await runOperation(`calculate-${key}`, async (id, version, assessmentId) => {
       if (key === "potential" && !assessmentId) {
         throw new Error("Potential assessment is unavailable.");
       }
-  
       await executeMutation(
         id, version, assessmentId,
         () => api(calculationPath(key, id, assessmentId), "POST"),
@@ -735,12 +725,10 @@ function ScoringConsole({ accessToken, employeeNumber }) {
     if (overrideScore === "" || !overrideReason.trim()) {
       return toast.error("Please provide both override score and reason.");
     }
-  
     const value = Number(overrideScore);
     if (!Number.isFinite(value) || value < 0 || value > 10) {
       return toast.error("Enter a valid override score between 0 and 10.");
     }
-  
     await runOperation("override-score", async (id, version, assessmentId) => {
       await executeMutation(
         id, version, assessmentId,
@@ -802,6 +790,81 @@ function ScoringConsole({ accessToken, employeeNumber }) {
         refreshList: true
       });
     }, { requireVerification: isReleased });
+  }
+
+  async function updateSWOTVisibility(field, enabled) {
+    if (!SWOT_VISIBILITY_FIELDS.includes(field) || typeof enabled !== "boolean") return;
+    if (!selectedQuestionnaire || !analyticsReleaseData || workflowBusy || analyticsReleaseLoading || operationRef.current) return;
+    if (analyticsReleaseData[field] === enabled) return;
+    const availabilityKey = field === "show_rm_swot" ? "has_rm_swot" : "has_skip_swot";
+    const evaluatorLabel = field === "show_rm_swot" ? "Reporting Manager" : "Skip-Level Manager";
+    if (enabled && analyticsReleaseData[availabilityKey] !== true) {
+      return toast.error(`No submitted ${evaluatorLabel} SWOT analysis is available.`);
+    }
+    const affectedEmployee = String(selectedQuestionnaire.employee_number || "");
+    await runOperation(`swot-visibility-${field}`, async (id, version) => {
+      releaseRequestRef.current?.abort();
+      releaseRequestRef.current = null;
+      setAnalyticsReleaseLoading(false);
+      let response;
+      try {
+        response = await api(`/api/scoring/analytics-release/toggle/${id}`, "PUT", { [field]: enabled });
+        if (!isCurrentSelection(id, version) || response?.stale) return null;
+        if (
+          !response ||
+          String(response.questionnaire_id) !== String(id) ||
+          typeof response.show_rm_swot !== "boolean" ||
+          typeof response.show_skip_swot !== "boolean" ||
+          typeof response.is_released_to_employee !== "boolean" ||
+          response[field] !== enabled
+        ) {
+          throw new Error("The server did not confirm the requested SWOT visibility setting.");
+        }
+        setAnalyticsReleaseData(previous => previous ? {
+          ...previous,
+          show_rm_swot: response.show_rm_swot,
+          show_skip_swot: response.show_skip_swot,
+          is_released_to_employee: response.is_released_to_employee,
+          released_at: response.released_at ?? previous.released_at,
+          unreleased_at: response.unreleased_at ?? previous.unreleased_at
+        } : previous);
+        setReleaseError("");
+        if (response.changed !== false) {
+          window.dispatchEvent(new CustomEvent(ANALYTICS_EVENT, {
+            detail: {
+              employeeNumber: affectedEmployee,
+              questionnaireId: id,
+              isReleased: response.is_released_to_employee,
+              visibilityChanged: true
+            }
+          }));
+        }
+      } catch (error) {
+        if (!isCurrentSelection(id, version)) return null;
+        await fetchAnalyticsReleaseStatus(id, version);
+        throw error;
+      }
+      const fresh = await fetchAnalyticsReleaseStatus(id, version);
+      if (!isCurrentSelection(id, version)) return null;
+      if (!fresh) {
+        toast.warning("SWOT visibility was saved, but the latest analytics metadata could not be verified. Refresh status before continuing.");
+        return response;
+      }
+      if (fresh[field] !== enabled) {
+        toast.warning("SWOT visibility has changed on the server. The latest setting is displayed.");
+        return response;
+      }
+      toast.success(response.message || `${evaluatorLabel} SWOT visibility ${enabled ? "enabled" : "disabled"} successfully.`);
+      return response;
+    });
+  }
+
+  async function refreshSWOT() {
+    await runOperation("refresh-swot", async (id, version) => {
+      const data = await fetchAnalyticsReleaseStatus(id, version);
+      if (data && isCurrentSelection(id, version)) toast.success("SWOT assessments refreshed.");
+      else if (isCurrentSelection(id, version)) toast.error("Unable to refresh SWOT assessments.");
+    });
   }
 
   async function refreshConsole() {
@@ -960,7 +1023,29 @@ function ScoringConsole({ accessToken, employeeNumber }) {
               </div>
             </div>
           </div>
+          {analyticsReleaseData && (
+            <PotentialSWOTVisibilityControls
+              data={analyticsReleaseData}
+              disabled={workflowBusy || analyticsReleaseLoading || Boolean(releaseError)}
+              pendingField={pendingSWOTField}
+              onVisibilityChange={updateSWOTVisibility}
+            />
+          )}
+          {analyticsReleaseLoading && !analyticsReleaseData && (
+            <div className="mt-5 rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-500 animate-pulse">Loading SWOT visibility preferences...</div>
+          )}
         </div>
+      )}
+      {selectedQuestionnaire && (
+        <PotentialSWOTReview
+          key={selectedId}
+          questionnaireId={selectedId}
+          data={analyticsReleaseData}
+          loading={analyticsReleaseLoading && !analyticsReleaseData}
+          error={releaseError}
+          disabled={workflowBusy || analyticsReleaseLoading}
+          onRefresh={refreshSWOT}
+        />
       )}
       {visibility.score && scoreData && (
         <>
@@ -1006,8 +1091,8 @@ function ScoringConsole({ accessToken, employeeNumber }) {
                 <label className="mb-2 block text-sm font-semibold text-[#111827]">Appraisal Override Percent</label>
                 <input type="number" min="0" step="0.01" value={appraisalOverridePercent} disabled={workflowBusy} onChange={event => setAppraisalOverridePercent(event.target.value)} placeholder="Enter override appraisal percent" className={`mb-3 ${inputClass}`} />
                 <label className="mb-2 block text-sm font-semibold text-[#111827]">Appraisal Override Reason</label>
-                <textarea value={appraisalOverrideReason} disabled={workflowBusy} onChange={event => setAppraisalOverrideReason(event.target.value)} placeholder="Enter override appraisal reason" className={inputClass} />
-                <button type="button" onClick={applyAppraisalOverride} disabled={!canOperate || !scoring.isCurrent("appraisal")} className={`mt-4 ${primaryClass}`}>{busy === "override-appraisal" ? "Applying..." : "Apply Appraisal Override"}</button>
+                <textarea value={appraisalOverrideReason} disabled={workflowBusy} onChange={event => setAppraisalOverrideReason(event.target.value)} placeholder="Enter override reason" className={inputClass} />
+                <button type="button" onClick={applyAppraisalOverride} disabled={!canOperate || !scoring.isCurrent("appraisal")} className={`mt-4 ${primaryClass}`}>{busy === "override-appraisal" ? "Applying..." : "Apply Override"}</button>
               </div>
               <div className={highlightClass}>
                 <p className="mb-3 text-xs font-medium uppercase tracking-wide text-gray-500">Recommendation Summary</p>

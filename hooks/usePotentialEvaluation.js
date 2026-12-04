@@ -7,6 +7,10 @@ import {
   buildPotentialEvaluationPayload, potentialResponsesChanged,
   getPotentialEvaluationProgress, getPotentialEvaluationState, getPotentialError
 } from "@/lib/potential/evaluationUtils";
+import {
+  SWOT_FIELDS, SWOT_MAX_LENGTH, normalizeSWOT,
+  validateSWOT, countCompletedSWOT, swotChanged
+} from "@/components/admin/potential/PotentialSWOTSection";
 
 async function requestPotential(path, accessToken, method = "GET", body, signal) {
   const headers = { Authorization: `Bearer ${accessToken}` };
@@ -24,6 +28,13 @@ async function requestPotential(path, accessToken, method = "GET", body, signal)
     const error = new Error(getPotentialError(data));
     error.status = response.status;
     error.data = data;
+    if (data?.swot && typeof data.swot === "object") {
+      const messages = Object.entries(data.swot).flatMap(([field, value]) => {
+        const values = Array.isArray(value) ? value : [value];
+        return values.filter(item => typeof item === "string").map(item => `${field}: ${item}`);
+      });
+      if (messages.length) error.message = messages.join(" ");
+    }
     throw error;
   }
   return data;
@@ -34,6 +45,9 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
   const [assessment, setAssessment] = useState(null);
   const [responses, setResponses] = useState({});
   const [originalResponses, setOriginalResponses] = useState({});
+  const [swot, setSWOT] = useState(() => normalizeSWOT());
+  const [originalSWOT, setOriginalSWOT] = useState(() => normalizeSWOT());
+  const [swotErrors, setSWOTErrors] = useState({});
   const [loading, setLoading] = useState(true);
   const [pendingAction, setPendingAction] = useState(null);
   const [error, setError] = useState("");
@@ -56,9 +70,13 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
     const normalized = normalizePotentialEvaluation(data);
     if (!normalized.id) normalized.id = Number(assessmentId);
     const answers = normalizePotentialResponses(normalized, evaluator);
+    const swotAnswers = normalizeSWOT(normalized.swot);
     setAssessment(normalized);
     setResponses(answers);
     setOriginalResponses(answers);
+    setSWOT(swotAnswers);
+    setOriginalSWOT(swotAnswers);
+    setSWOTErrors({});
     setValidationErrors({});
     setConflict(false);
     setRequiresReload(false);
@@ -98,6 +116,9 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
     setAssessment(null);
     setResponses({});
     setOriginalResponses({});
+    setSWOT(normalizeSWOT());
+    setOriginalSWOT(normalizeSWOT());
+    setSWOTErrors({});
     setValidationErrors({});
     setConflict(false);
     setRequiresReload(false);
@@ -108,9 +129,15 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
     };
   }, [loadAssessment]);
 
-  const dirty = useMemo(() => potentialResponsesChanged(responses, originalResponses), [responses, originalResponses]);
+  const dirty = useMemo(() =>
+    potentialResponsesChanged(responses, originalResponses) ||
+    swotChanged(swot, originalSWOT),
+    [responses, originalResponses, swot, originalSWOT]
+  );
   const state = useMemo(() => getPotentialEvaluationState(assessment, evaluator), [assessment, evaluator]);
   const progress = useMemo(() => getPotentialEvaluationProgress(assessment?.questions, responses), [assessment, responses]);
+  const swotCompleted = useMemo(() => countCompletedSWOT(swot), [swot]);
+  const swotMaxLength = Number(assessment?.swot_max_length) > 0 ? Number(assessment.swot_max_length) : SWOT_MAX_LENGTH;
   const busy = Boolean(pendingAction);
   const editable = state.canEvaluate && !busy && !loading && !conflict && !requiresReload;
 
@@ -135,27 +162,56 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
     });
   }, [editable]);
 
+  const updateSWOT = useCallback((field, value) => {
+    if (!editable || operationRef.current || !SWOT_FIELDS.includes(field) || typeof value !== "string") return;
+    if (value.length > swotMaxLength) return;
+    setSWOT(previous => ({ ...previous, [field]: value }));
+    setSWOTErrors(previous => {
+      if (!previous[field]) return previous;
+      const next = { ...previous };
+      delete next[field];
+      return next;
+    });
+  }, [editable, swotMaxLength]);
+
   const invalidateEvaluationQueries = async () => {
     await queryClient.invalidateQueries({ queryKey: ["potential"] });
   };
 
   const execute = async submitting => {
     if (!editable || operationRef.current) return null;
+    const errors = validateSWOT(swot, submitting, swotMaxLength);
+    if (Object.keys(errors).length) {
+      setSWOTErrors(errors);
+      throw new Error(submitting ? "Complete all four SWOT fields before submitting." : "Correct invalid SWOT responses before saving.");
+    }
     operationRef.current = true;
     setPendingAction(submitting ? "submit" : "save");
     setError("");
     const operationContext = contextKey;
     const isCurrent = () => mountedRef.current && contextRef.current === operationContext;
     try {
-      const payload = buildPotentialEvaluationPayload(assessment, responses, submitting);
-      if (!submitting && !payload.responses.length) throw new Error("Answer at least one question before saving a draft.");
+      const normalizedSWOT = Object.fromEntries(SWOT_FIELDS.map(field => [field, swot[field].trim()]));
+      const payload = {
+        ...buildPotentialEvaluationPayload(assessment, responses, submitting),
+        swot: normalizedSWOT
+      };
+      if (!submitting && !payload.responses.length && !swotChanged(swot, originalSWOT)) {
+        throw new Error("Enter at least one question response or SWOT response before saving a draft.");
+      }
       const path = submitting ? `evaluations/${assessmentId}/submit` : `${evaluator}/save`;
       const result = await requestPotential(path, accessToken, "POST", payload);
       if (!isCurrent()) return null;
       if (submitting) {
         setOriginalResponses(responses);
+        setSWOT(normalizedSWOT);
+        setOriginalSWOT(normalizedSWOT);
+        setSWOTErrors({});
         setAssessment(previous => ({
           ...previous,
+          swot: normalizedSWOT,
+          swot_complete: true,
+          swot_required: false,
           is_submitted: true,
           can_evaluate: false,
           ...(evaluator === "rm" ? { rm_submitted: true } : { skip_submitted: true })
@@ -173,11 +229,22 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
         if (!isCurrent()) return null;
         setRequiresReload(true);
         setOriginalResponses(responses);
+        setSWOT(normalizedSWOT);
+        setOriginalSWOT(normalizedSWOT);
+        setSWOTErrors({});
         return { success: true, submitted: false, requiresReload: true, data: result };
       }
     } catch (error) {
       if (!isCurrent()) return null;
       if (error.status === 409) setConflict(true);
+      if (error.data?.swot && typeof error.data.swot === "object") {
+        const fieldErrors = {};
+        for (const field of SWOT_FIELDS) {
+          const value = error.data.swot[field];
+          if (value) fieldErrors[field] = Array.isArray(value) ? value.join(" ") : String(value);
+        }
+        setSWOTErrors(fieldErrors);
+      }
       setError(error.message || "Unable to complete Potential evaluation.");
       throw error;
     } finally {
@@ -189,6 +256,8 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
   const discardChanges = () => {
     if (busy || conflict || requiresReload) return;
     setResponses(originalResponses);
+    setSWOT(originalSWOT);
+    setSWOTErrors({});
     setValidationErrors({});
     setError("");
   };
@@ -197,6 +266,8 @@ export function usePotentialEvaluation(accessToken, assessmentId, evaluator) {
     assessment, responses, originalResponses, loading, busy, editable,
     error, conflict, requiresReload, dirty, progress, state,
     pendingAction, validationErrors, setValidationErrors,
+    swot, originalSWOT, swotErrors, setSWOTErrors,
+    swotCompleted, swotMaxLength, updateSWOT,
     updateResponse, discardChanges,
     saveDraft: () => execute(false),
     submit: () => execute(true),
