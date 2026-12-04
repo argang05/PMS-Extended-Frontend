@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import AppHeader from "@/components/layout/AppHeader";
 import { useAuth } from "@/app/context/AuthContext";
-import ReviewStatusTracker from "@/components/ReviewStatusTracker";
+import ReviewStatusTracker, { getReviewDisplayStatus, getPeerReviewProgress } from "@/components/ReviewStatusTracker";
 import PeerAssignmentManager from "@/components/PeerAssignmentManager";
 
 const cardClass = "rounded-2xl bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md";
@@ -91,18 +91,22 @@ function ReviewQueue({ title, items, role, user, canReview, reviewPath, buttonLa
     <section className="mt-10">
       <QueueHeader title={title} count={items.length} />
       <div className="grid gap-5 md:grid-cols-2">
-        {items.map(item => (
-          <div key={item.questionnaire_id} className={cardClass}>
-            <EmployeeCardHeader item={item} status={item.status === "draft" ? "NOT SUBMITTED YET" : formatStatus(item.status)} />
-            <EmployeeDetails item={item} />
-            <div className="mb-4">
-              <ReviewStatusTracker status={item.status} role={role} skipReviewRequired={getSkipReviewRequired(item, role, user)} compact />
+        {items.map(item => {
+          const displayStatus = getReviewDisplayStatus(item);
+          const skipReviewRequired = getSkipReviewRequired(item, role, user);
+          return (
+            <div key={item.questionnaire_id} className={cardClass}>
+              <EmployeeCardHeader item={item} status={displayStatus === "draft" ? "NOT SUBMITTED YET" : formatStatus(displayStatus)} />
+              <EmployeeDetails item={item} />
+              <div className="mb-4">
+                <ReviewStatusTracker status={displayStatus} role={role} skipReviewRequired={skipReviewRequired} compact />
+              </div>
+              {canReview(item) && (
+                <Link href={reviewPath(item)} className={`inline-block ${primaryClass}`}>{buttonLabel}</Link>
+              )}
             </div>
-            {canReview(item) && (
-              <Link href={reviewPath(item)} className={`inline-block ${primaryClass}`}>{buttonLabel}</Link>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </section>
   );
@@ -242,14 +246,15 @@ export default function DashboardPage() {
 
   const showQuestionnaireCard = !statusData?.exists || statusData?.status === "draft";
   const showStatusTracker = Boolean(statusData?.exists && statusData?.status && statusData.status !== "draft");
-  const peerProgress = statusData?.peer_review;
-  const assignedPeers = peerProgress?.assigned ?? 0;
-  const completedPeers = peerProgress?.completed ?? 0;
+  const selfDisplayStatus = getReviewDisplayStatus(statusData);
   const peerSummary = useMemo(() => {
-    if (!peerProgress || !assignedPeers) return "No peer reviewers assigned";
-    if (peerProgress.all_completed) return "All peer reviews completed";
-    return `${completedPeers} of ${assignedPeers} peer reviews completed`;
-  }, [peerProgress, assignedPeers, completedPeers]);
+    const peerProgress = getPeerReviewProgress(statusData);
+    if (!peerProgress) return "Peer review information unavailable";
+    if (peerProgress.assigned === 0) return "No peer reviewers assigned";
+    if (peerProgress.allCompleted) return "All peer reviews completed";
+    if (peerProgress.completed === null) return `${peerProgress.assigned} peer reviewers assigned`;
+    return `${peerProgress.completed} of ${peerProgress.assigned} peer reviews completed`;
+  }, [statusData]);
 
   return (
     <main className="min-h-screen bg-[#F3F4F6]">
@@ -283,7 +288,7 @@ export default function DashboardPage() {
                     <h2 className="text-xl font-semibold tracking-tight text-[#111827]">Your Performance Review Workflow Status</h2>
                     <p className="mt-1 text-sm text-gray-600">Track the progress of your submitted performance questionnaire.</p>
                   </div>
-                  <span className={badgeClass}>{String(statusData?.status || "").replaceAll("_", " ")}</span>
+                  <span className={badgeClass}>{formatStatus(selfDisplayStatus)}</span>
                 </div>
                 <div className="grid gap-4 rounded-2xl border border-gray-200 bg-[#FCFCFD] p-5 md:grid-cols-2">
                   <div>
@@ -304,7 +309,7 @@ export default function DashboardPage() {
                   </div>
                 </div>
                 <div className="mt-6">
-                  <ReviewStatusTracker status={statusData?.status} role="self" skipReviewRequired={getSkipReviewRequired(statusData, "self", user)} />
+                  <ReviewStatusTracker status={selfDisplayStatus} role="self" skipReviewRequired={getSkipReviewRequired(statusData, "self", user)} />
                 </div>
                 <PeerAssignmentManager questionnaireId={statusData?.questionnaire_id} accessToken={accessToken} onUpdate={() => loadDashboardData(false)} />
               </div>

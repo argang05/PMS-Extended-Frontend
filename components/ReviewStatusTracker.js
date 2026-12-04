@@ -9,15 +9,47 @@ const SM_TRACKER_STEPS = [
   "Self Submitted", "Under RM Review", "Reviewed by RM"
 ];
 
+function normalizeStatus(status) {
+  return String(status || "").trim().toLowerCase();
+}
+
+export function getPeerReviewProgress(item) {
+  const peerReview = item?.peer_review;
+  if (!peerReview || typeof peerReview !== "object") return null;
+  const parseCount = value => {
+    if (typeof value !== "number" && typeof value !== "string") return null;
+    if (typeof value === "string" && !value.trim()) return null;
+    const count = Number(value);
+    return Number.isInteger(count) && count >= 0 ? count : null;
+  };
+  const assigned = parseCount(peerReview.assigned);
+  const completed = parseCount(peerReview.completed);
+  if (assigned === null) return null;
+  return {
+    assigned,
+    completed,
+    allCompleted: assigned === 0 ||
+      peerReview.all_completed === true ||
+      (completed !== null && completed >= assigned)
+  };
+}
+
+export function getReviewDisplayStatus(item) {
+  const status = normalizeStatus(item?.status);
+  if (status !== "under_peer_review") return status;
+  const peerProgress = getPeerReviewProgress(item);
+  if (peerProgress?.allCompleted) return "completed";
+  return status;
+}
+
 function getCurrentStep(status, skipReviewRequired) {
-  const normalized = String(status || "").trim().toLowerCase();
-  switch (normalized) {
+  switch (normalizeStatus(status)) {
     case "self_submitted": return 1;
-    case "under_rm_review":
-    case "under_peer_review": return 2;
+    case "under_rm_review": return 2;
     case "rm_reviewed": return 3;
     case "under_skip_review": return skipReviewRequired ? 4 : 3;
     case "skip_reviewed":
+    case "under_peer_review":
     case "completed": return skipReviewRequired ? 5 : 3;
     default: return 0;
   }
@@ -27,7 +59,7 @@ export default function ReviewStatusTracker({
   status, compact = false, skipReviewRequired: skipReviewRequiredProp, role = "self"
 }) {
   const { user } = useAuth();
-  const normalizedStatus = String(status || "").trim().toLowerCase();
+  const normalizedStatus = normalizeStatus(status);
   const rmBand = String(user?.reporting_manager?.band || "").toUpperCase().trim();
   const hasSkipStage = ["under_skip_review", "skip_reviewed"].includes(normalizedStatus);
   const skipReviewRequired = role === "skip" || hasSkipStage
@@ -40,7 +72,8 @@ export default function ReviewStatusTracker({
   const trackerSteps = skipReviewRequired ? DEFAULT_TRACKER_STEPS : SM_TRACKER_STEPS;
   const currentStep = getCurrentStep(normalizedStatus, skipReviewRequired);
   const progressPercent = currentStep <= 1 ? 0 : ((currentStep - 1) / (trackerSteps.length - 1)) * 100;
-  const terminal = ["completed", "skip_reviewed"].includes(normalizedStatus) || (!skipReviewRequired && normalizedStatus === "rm_reviewed");
+  const terminal = ["completed", "skip_reviewed", "under_peer_review"].includes(normalizedStatus) ||
+    (!skipReviewRequired && normalizedStatus === "rm_reviewed");
   const trackInset = 50 / trackerSteps.length;
 
   return (
